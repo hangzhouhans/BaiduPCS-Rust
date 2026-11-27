@@ -2072,12 +2072,14 @@ impl NetdiskClient {
                             refreshed_stoken.is_some()
                         );
 
-                        self.create_folder_once(remote_path).await.map_err(|retry_error| {
-                            retry_error.context(format!(
-                                "百度 Web 会话刷新后重试创建文件夹仍失败；首次错误: {}",
-                                first_error_message
-                            ))
-                        })
+                        self.create_folder_once(remote_path)
+                            .await
+                            .map_err(|retry_error| {
+                                retry_error.context(format!(
+                                    "百度 Web 会话刷新后重试创建文件夹仍失败；首次错误: {}",
+                                    first_error_message
+                                ))
+                            })
                     }
                     Err(refresh_error) => Err(first_error.context(format!(
                         "创建文件夹失败（errno=-6），自动刷新百度 Web 会话也失败: {}",

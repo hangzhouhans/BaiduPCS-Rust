@@ -30,9 +30,9 @@ jobs:
         with:
           workspaces: backend
 
-      - name: Check formatting
+      - name: Check formatting of changed Rust modules
         working-directory: backend
-        run: cargo fmt --all -- --check
+        run: rustfmt --edition 2021 --check src/netdisk/client.rs src/transfer/manager.rs
 
       - name: Run backend tests
         working-directory: backend

@@ -1098,7 +1098,10 @@ impl TransferManager {
                 }
                 Err(e) => {
                     let err_msg = e.to_string();
-                    if !e.chain().any(|cause| has_netdisk_errno(&cause.to_string(), -8)) {
+                    if !e
+                        .chain()
+                        .any(|cause| has_netdisk_errno(&cause.to_string(), -8))
+                    {
                         error!("创建临时目录失败: {}", err_msg);
                         return Err(e.context(format!("创建临时目录失败: {}", save_path)));
                     }
@@ -1354,15 +1357,17 @@ impl TransferManager {
                                 batch_num, group_target_dir
                             );
                             match ensure_dirs_exist(&client, &group_target_dir).await {
-                                Ok(()) => client
-                                    .transfer_share_files_for(
-                                        &share_info,
-                                        &group_fs_ids,
-                                        &group_target_dir,
-                                        Some(task_id),
-                                        randsk.as_deref(),
-                                    )
-                                    .await,
+                                Ok(()) => {
+                                    client
+                                        .transfer_share_files_for(
+                                            &share_info,
+                                            &group_fs_ids,
+                                            &group_target_dir,
+                                            Some(task_id),
+                                            randsk.as_deref(),
+                                        )
+                                        .await
+                                }
                                 Err(e) => Err(e.context(format!(
                                     "转存路径修复失败，未重新提交批次 {}: {}",
                                     batch_num, group_target_dir
@@ -5689,8 +5694,15 @@ fn is_internal_config_id(id: &str) -> bool {
 /// 对没有可识别错误码的异常保守处理：不尝试创建目录。
 fn has_netdisk_errno(message: &str, expected: i64) -> bool {
     const PREFIXES: &[&str] = &[
-        "errno=", "errno:", "\"errno\":", "error_code=", "error_code:",
-        "API error ", "API 错误码:", "错误码:", "错误码：",
+        "errno=",
+        "errno:",
+        "\"errno\":",
+        "error_code=",
+        "error_code:",
+        "API error ",
+        "API 错误码:",
+        "错误码:",
+        "错误码：",
     ];
     PREFIXES.iter().any(|prefix| {
         message.match_indices(*prefix).any(|(start, matched)| {
@@ -5726,10 +5738,15 @@ async fn probe_transfer_dir(client: &NetdiskClient, path: &str) -> Result<bool> 
             -9 => Ok(false),
             code => anyhow::bail!(
                 "检查网盘目录失败: {}, errno={}, message={}",
-                path, code, resp.errmsg
+                path,
+                code,
+                resp.errmsg
             ),
         },
-        Err(e) if e.chain().any(|cause| has_netdisk_errno(&cause.to_string(), -9)) => {
+        Err(e)
+            if e.chain()
+                .any(|cause| has_netdisk_errno(&cause.to_string(), -9)) =>
+        {
             Ok(false)
         }
         Err(e) => Err(e.context(format!("检查网盘目录失败: {}", path))),
@@ -5760,12 +5777,16 @@ async fn ensure_dirs_exist(client: &NetdiskClient, path: &str) -> Result<()> {
                 if !actual.is_empty() && actual != cumulative.as_str() {
                     anyhow::bail!(
                         "目录创建返回不同路径: 期望={}, 实际={}（未自动删除）",
-                        cumulative, actual
+                        cumulative,
+                        actual
                     );
                 }
             }
             // 目录可能在探测后被另一个任务创建。仅对明确的已存在错误进行复查。
-            Err(e) if e.chain().any(|cause| has_netdisk_errno(&cause.to_string(), -8)) => {
+            Err(e)
+                if e.chain()
+                    .any(|cause| has_netdisk_errno(&cause.to_string(), -8)) =>
+            {
                 if !probe_transfer_dir(client, &cumulative).await? {
                     return Err(e.context(format!("目录已存在但无法验证: {}", cumulative)));
                 }
@@ -6386,10 +6407,11 @@ async fn split_over_limit_batch(
         // 子项落到 <目标目录>/<该目录名>，保持原有目录结构
         let child_dir = format!("{}/{}", dir.trim_end_matches('/'), only.name);
         if let Err(e) = ensure_dirs_exist(ctx.client, &child_dir).await {
-            warn!("下钻前预建目录失败，跳过该分支: {}, error={:#}", child_dir, e);
-            directory_errors.push(format!(
-                "下钻前预建目录失败: {}, error={:#}", child_dir, e
-            ));
+            warn!(
+                "下钻前预建目录失败，跳过该分支: {}, error={:#}",
+                child_dir, e
+            );
+            directory_errors.push(format!("下钻前预建目录失败: {}, error={:#}", child_dir, e));
             continue;
         }
         info!(
@@ -6618,7 +6640,10 @@ mod tests {
         assert!(!has_netdisk_errno("errno=20", 2));
         assert!(!has_netdisk_errno("task_errno=-9", -9));
         assert!(!has_netdisk_errno("request_id=123-9", -9));
-        assert!(!has_netdisk_errno("connection timeout: directory not found", -9));
+        assert!(!has_netdisk_errno(
+            "connection timeout: directory not found",
+            -9
+        ));
     }
 
     #[test]
