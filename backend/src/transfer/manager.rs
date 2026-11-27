@@ -1098,12 +1098,15 @@ impl TransferManager {
                 }
                 Err(e) => {
                     let err_msg = e.to_string();
-                    if !err_msg.contains("errno=-8") {
+                    if !e.chain().any(|cause| has_netdisk_errno(&cause.to_string(), -8)) {
                         error!("创建临时目录失败: {}", err_msg);
-                        anyhow::bail!("创建临时目录失败: {}", err_msg);
+                        return Err(e.context(format!("创建临时目录失败: {}", save_path)));
                     }
-                    info!("临时目录已存在，继续转存: {}", save_path);
+                    info!("临时目录已存在，等待验证: {}", save_path);
                 }
+            }
+            if !probe_transfer_dir(&client, &save_path).await? {
+                anyhow::bail!("临时目录创建后仍不存在: {}", save_path);
             }
         }
 
@@ -1279,9 +1282,9 @@ impl TransferManager {
             // 确保 save_path 本身存在（普通转存可能复用历史路径，路径被删后会导致 errno=2）
             // 分享直下模式下，临时目录已在上方正确创建，此处跳过。
             if !save_path.trim_end_matches('/').is_empty() && !is_share_direct_download {
-                if let Err(e) = ensure_dirs_exist(&client, &save_path).await {
-                    warn!("预建 save_path 目录失败: {}", e);
-                }
+                ensure_dirs_exist(&client, &save_path)
+                    .await
+                    .with_context(|| format!("预建保存目录失败: {}", save_path))?;
             }
 
             for (batch_idx, (relative_parent, group_files)) in groups.into_iter().enumerate() {
@@ -1316,9 +1319,14 @@ impl TransferManager {
                 if !relative_parent.is_empty() {
                     if let Err(e) = ensure_dirs_exist(&client, &group_target_dir).await {
                         warn!(
-                            "预建批次目录失败（将在转存时重试）: {}, error={}",
+                            "预建批次目录失败，跳过该批次: {}, error={:#}",
                             group_target_dir, e
                         );
+                        all_results.push((batch_num, relative_parent, group_files, Err(e)));
+                        if batch_num < total_groups {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                        }
+                        continue;
                     }
                 }
 
@@ -1340,23 +1348,26 @@ impl TransferManager {
                 let result = match &result {
                     Ok(r) if !r.success => {
                         let err_msg = r.error.as_deref().unwrap_or("");
-                        if err_msg.contains("errno\":2") || err_msg.contains("路径不存在") {
+                        if has_netdisk_errno(err_msg, 2) || err_msg.contains("路径不存在") {
                             warn!(
                                 "批次 {} 路径不存在，逐级创建目录后重试: {}",
                                 batch_num, group_target_dir
                             );
-                            if let Err(e) = ensure_dirs_exist(&client, &group_target_dir).await {
-                                warn!("重试时创建目录失败: {}", e);
+                            match ensure_dirs_exist(&client, &group_target_dir).await {
+                                Ok(()) => client
+                                    .transfer_share_files_for(
+                                        &share_info,
+                                        &group_fs_ids,
+                                        &group_target_dir,
+                                        Some(task_id),
+                                        randsk.as_deref(),
+                                    )
+                                    .await,
+                                Err(e) => Err(e.context(format!(
+                                    "转存路径修复失败，未重新提交批次 {}: {}",
+                                    batch_num, group_target_dir
+                                ))),
                             }
-                            client
-                                .transfer_share_files_for(
-                                    &share_info,
-                                    &group_fs_ids,
-                                    &group_target_dir,
-                                    Some(task_id),
-                                    randsk.as_deref(),
-                                )
-                                .await
                         } else {
                             result
                         }
@@ -5674,35 +5685,100 @@ fn is_internal_config_id(id: &str) -> bool {
     id.starts_with("share-sync:") || id.starts_with(crate::cross_account::INTERNAL_CONFIG_PREFIX)
 }
 
-/// 逐级确保网盘路径存在，已存在的目录跳过创建，避免百度 API 静默重命名。
-/// 一旦发现某层不存在，后续子目录直接创建不再检查（父不存在则子必不存在）。
-/// 使用 get_file_list 直接对目标路径探测（page_size=1），避免列举父目录受条目数限制。
+/// 识别显式业务错误码，避免将 errno=-90、errno=20 或 task_errno 当成目标错误码。
+/// 对没有可识别错误码的异常保守处理：不尝试创建目录。
+fn has_netdisk_errno(message: &str, expected: i64) -> bool {
+    const PREFIXES: &[&str] = &[
+        "errno=", "errno:", "\"errno\":", "error_code=", "error_code:",
+        "API error ", "API 错误码:", "错误码:", "错误码：",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        message.match_indices(*prefix).any(|(start, matched)| {
+            if message[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return false;
+            }
+            let tail = message[start + matched.len()..].trim_start();
+            let number: String = tail
+                .chars()
+                .enumerate()
+                .take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && *c == '-'))
+                .map(|(_, c)| c)
+                .collect();
+            number.parse::<i64>().ok() == Some(expected)
+                && !tail[number.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        })
+    })
+}
+
+/// 仅将明确的网盘目录不存在错误 (-9) 视为缺失。
+/// get_file_list 既可能返回带 errno 的响应，也可能返回 anyhow 错误。
+async fn probe_transfer_dir(client: &NetdiskClient, path: &str) -> Result<bool> {
+    match client.get_file_list(path, 1, 1).await {
+        Ok(resp) => match resp.errno {
+            0 => Ok(true),
+            -9 => Ok(false),
+            code => anyhow::bail!(
+                "检查网盘目录失败: {}, errno={}, message={}",
+                path, code, resp.errmsg
+            ),
+        },
+        Err(e) if e.chain().any(|cause| has_netdisk_errno(&cause.to_string(), -9)) => {
+            Ok(false)
+        }
+        Err(e) => Err(e.context(format!("检查网盘目录失败: {}", path))),
+    }
+}
+
+/// 逐级确保网盘路径存在。只有明确不存在的目录才允许创建。
+/// 鉴权、网络等异常保留原始错误，不误判为目录不存在。
 async fn ensure_dirs_exist(client: &NetdiskClient, path: &str) -> Result<()> {
     let path = path.trim_end_matches('/');
     if path.is_empty() {
         return Ok(());
     }
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut cumulative = String::new();
-    let mut parent_missing = false;
-    for seg in &segments {
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
         cumulative.push('/');
         cumulative.push_str(seg);
 
-        if !parent_missing {
-            // 直接对目标路径调用 get_file_list：目录存在返回 Ok，不存在返回 Err
-            let exists = client.get_file_list(&cumulative, 1, 1).await.is_ok();
-            if exists {
-                info!("目录已存在，跳过创建: {}", cumulative);
-                continue;
-            }
-            parent_missing = true;
+        if probe_transfer_dir(client, &cumulative).await? {
+            debug!("目录已存在，跳过创建: {}", cumulative);
+            continue;
         }
 
         info!("创建目录: {}", cumulative);
-        if let Err(e) = client.create_folder(&cumulative).await {
-            warn!("创建目录失败: {} error={}", cumulative, e);
+        match client.create_folder(&cumulative).await {
+            Ok(resp) => {
+                let actual = resp.path.trim_end_matches('/');
+                if !actual.is_empty() && actual != cumulative.as_str() {
+                    anyhow::bail!(
+                        "目录创建返回不同路径: 期望={}, 实际={}（未自动删除）",
+                        cumulative, actual
+                    );
+                }
+            }
+            // 目录可能在探测后被另一个任务创建。仅对明确的已存在错误进行复查。
+            Err(e) if e.chain().any(|cause| has_netdisk_errno(&cause.to_string(), -8)) => {
+                if !probe_transfer_dir(client, &cumulative).await? {
+                    return Err(e.context(format!("目录已存在但无法验证: {}", cumulative)));
+                }
+                debug!("并发创建的目录已验证: {}", cumulative);
+                continue;
+            }
+            Err(e) => return Err(e.context(format!("创建文件夹失败: {}", cumulative))),
         }
+
+        if !probe_transfer_dir(client, &cumulative).await? {
+            anyhow::bail!("目录创建后仍不存在: {}", cumulative);
+        }
+        info!("目录创建成功（已验证）: {}", cumulative);
     }
     Ok(())
 }
@@ -6168,6 +6244,7 @@ async fn split_over_limit_batch(
         error: None,
     };
     let mut last_error: Option<String> = None;
+    let mut directory_errors: Vec<String> = Vec::new();
     let mut submits = 0usize;
     let mut lists = 0usize;
 
@@ -6309,7 +6386,11 @@ async fn split_over_limit_batch(
         // 子项落到 <目标目录>/<该目录名>，保持原有目录结构
         let child_dir = format!("{}/{}", dir.trim_end_matches('/'), only.name);
         if let Err(e) = ensure_dirs_exist(ctx.client, &child_dir).await {
-            warn!("下钻前预建目录失败（继续尝试）: {}, error={}", child_dir, e);
+            warn!("下钻前预建目录失败，跳过该分支: {}, error={:#}", child_dir, e);
+            directory_errors.push(format!(
+                "下钻前预建目录失败: {}, error={:#}", child_dir, e
+            ));
+            continue;
         }
         info!(
             "超限下钻: 目录 {} → {} 个子项 -> {}, depth={}",
@@ -6321,7 +6402,14 @@ async fn split_over_limit_batch(
         pending.push((children, child_dir, depth + 1));
     }
 
-    merged.error = last_error;
+    if let Some(error) = last_error {
+        directory_errors.push(error);
+    }
+    merged.error = if directory_errors.is_empty() {
+        None
+    } else {
+        Some(directory_errors.join("；"))
+    };
     info!(
         "超限拆分完成: 提交 {} 次, 列目录 {} 次, success={}, 转存 {}/{} 个单元",
         submits,
@@ -6516,6 +6604,22 @@ fn merge_batch_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_has_netdisk_errno_exact_match() {
+        assert!(has_netdisk_errno("errno=-9", -9));
+        assert!(has_netdisk_errno(r#"{"errno": -9}"#, -9));
+        assert!(has_netdisk_errno("API error -9: not found", -9));
+        assert!(has_netdisk_errno("API 错误码: -9", -9));
+        assert!(has_netdisk_errno("error_code=-8, error_msg=", -8));
+        assert!(has_netdisk_errno(r#"{"errno":2}"#, 2));
+        assert!(!has_netdisk_errno("errno=-90", -9));
+        assert!(!has_netdisk_errno("errno=-6", -9));
+        assert!(!has_netdisk_errno("errno=20", 2));
+        assert!(!has_netdisk_errno("task_errno=-9", -9));
+        assert!(!has_netdisk_errno("request_id=123-9", -9));
+        assert!(!has_netdisk_errno("connection timeout: directory not found", -9));
+    }
 
     #[test]
     fn test_is_internal_config_id() {

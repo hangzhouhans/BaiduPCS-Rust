@@ -2038,7 +2038,78 @@ impl NetdiskClient {
     ///
     /// # 返回
     /// 创建文件夹响应
+    /// 创建文件夹；遇到百度会话鉴权失败（errno=-6）时，刷新 Web 会话并重试一次。
+    ///
+    /// 目录创建走网页端 /api/create，依赖 bdstoken 与 Cookie 会话。
+    /// REST 文件列表正常不代表网页端写会话仍有效，因此在此处做一次定向自愈。
     pub async fn create_folder(&self, remote_path: &str) -> Result<CreateFileResponse> {
+        let previous_bdstoken = self.bdstoken.lock().await.clone();
+
+        match self.create_folder_once(remote_path).await {
+            Ok(response) => Ok(response),
+            Err(first_error) if Self::error_has_netdisk_errno(&first_error, -6) => {
+                let first_error_message = first_error.to_string();
+                warn!(
+                    "创建文件夹遇到 errno=-6，尝试刷新百度 Web 会话并重试一次: {}",
+                    remote_path
+                );
+
+                match self.warmup_and_get_cookies().await {
+                    Ok((_, _, refreshed_bdstoken, refreshed_stoken)) => {
+                        let Some(refreshed_token) = refreshed_bdstoken else {
+                            return Err(first_error.context(
+                                "百度 Web 会话刷新未获取到 bdstoken；请重新扫码登录或导入包含 STOKEN 的完整 Cookie",
+                            ));
+                        };
+
+                        if previous_bdstoken.as_deref() == Some(refreshed_token.as_str()) {
+                            warn!("创建文件夹会话刷新后 bdstoken 未变化，仍执行一次受控重试");
+                        } else {
+                            info!("创建文件夹会话刷新成功，已更新 bdstoken");
+                        }
+                        info!(
+                            "创建文件夹会话刷新结果: bdstoken=已获取, STOKEN={}",
+                            refreshed_stoken.is_some()
+                        );
+
+                        self.create_folder_once(remote_path).await.map_err(|retry_error| {
+                            retry_error.context(format!(
+                                "百度 Web 会话刷新后重试创建文件夹仍失败；首次错误: {}",
+                                first_error_message
+                            ))
+                        })
+                    }
+                    Err(refresh_error) => Err(first_error.context(format!(
+                        "创建文件夹失败（errno=-6），自动刷新百度 Web 会话也失败: {}",
+                        refresh_error
+                    ))),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn error_has_netdisk_errno(error: &anyhow::Error, expected: i32) -> bool {
+        let marker = format!("errno={}", expected);
+        error.chain().any(|cause| {
+            let message = cause.to_string();
+            message.match_indices(&marker).any(|(start, matched)| {
+                if message[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return false;
+                }
+                !message[start + matched.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || c == '_' || c == '.')
+            })
+        })
+    }
+
+    async fn create_folder_once(&self, remote_path: &str) -> Result<CreateFileResponse> {
         // 获取 bdstoken（只获取一次锁，立即克隆并释放，避免死锁）
         let bdstoken = {
             let token_guard = self.bdstoken.lock().await;
@@ -4890,6 +4961,19 @@ mod tests {
 
     fn create_test_user_auth() -> UserAuth {
         UserAuth::new(123456789, "test_user".to_string(), "test_bduss".to_string())
+    }
+
+    #[test]
+    fn test_error_has_netdisk_errno_exact_match() {
+        let auth_error = anyhow::anyhow!("创建文件夹失败: errno=-6, msg=");
+        assert!(NetdiskClient::error_has_netdisk_errno(&auth_error, -6));
+        assert!(!NetdiskClient::error_has_netdisk_errno(&auth_error, -8));
+
+        let longer_code = anyhow::anyhow!("创建文件夹失败: errno=-60, msg=");
+        assert!(!NetdiskClient::error_has_netdisk_errno(&longer_code, -6));
+
+        let nested_code = anyhow::anyhow!("task_errno=-6");
+        assert!(!NetdiskClient::error_has_netdisk_errno(&nested_code, -6));
     }
 
     #[test]
