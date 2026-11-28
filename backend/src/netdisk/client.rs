@@ -204,8 +204,7 @@ impl NetdiskClient {
                 && user_auth.bdstoken.is_some(),
         ));
 
-        let runtime_stoken =
-            Arc::new(std::sync::RwLock::new(user_auth.stoken.clone()));
+        let runtime_stoken = Arc::new(std::sync::RwLock::new(user_auth.stoken.clone()));
 
         Ok(Self {
             client,
@@ -5020,8 +5019,12 @@ mod tests {
         client.update_current_stoken(Some("new_stoken"));
 
         let cookies = client.collect_all_baidu_cookies().await.unwrap();
-        assert!(cookies.split("; ").any(|cookie| cookie == "STOKEN=new_stoken"));
-        assert!(!cookies.split("; ").any(|cookie| cookie == "STOKEN=old_stoken"));
+        assert!(cookies
+            .split("; ")
+            .any(|cookie| cookie == "STOKEN=new_stoken"));
+        assert!(!cookies
+            .split("; ")
+            .any(|cookie| cookie == "STOKEN=old_stoken"));
         assert_eq!(
             client.bduss_cookie_header(),
             "BDUSS=test_bduss; STOKEN=new_stoken"
