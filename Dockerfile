@@ -67,6 +67,9 @@ RUN mkdir -p /app/downloads /app/config /app/data /app/logs /app/wal
 # 复制配置文件示例
 COPY config/app.toml.example /app/config/app.toml.example
 
+# 保留上游许可及额外使用条款
+COPY LICENSE /app/LICENSE
+
 # 设置环境变量
 ENV RUST_LOG=info
 ENV RUST_BACKTRACE=1
