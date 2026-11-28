@@ -69,8 +69,10 @@ pub struct NetdiskClient {
     client: Client,
     /// Cookie Jar (用于调试和检查 Cookie 状态)
     cookie_jar: std::sync::Arc<reqwest::cookie::Jar>,
-    /// 用户认证信息
+    /// 用户认证信息（登录时的基础快照）
     user_auth: UserAuth,
+    /// 运行时有效 STOKEN：Web 预热可能轮换 STOKEN，不能继续使用 user_auth 中的旧快照
+    runtime_stoken: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     /// Android 端 User-Agent（用于 Locate/下载等接口）
     mobile_user_agent: String,
     /// Web 端 User-Agent（PCS/浏览器接口需要）
@@ -202,10 +204,14 @@ impl NetdiskClient {
                 && user_auth.bdstoken.is_some(),
         ));
 
+        let runtime_stoken =
+            Arc::new(std::sync::RwLock::new(user_auth.stoken.clone()));
+
         Ok(Self {
             client,
             cookie_jar: jar,
             user_auth,
+            runtime_stoken,
             mobile_user_agent: Self::default_mobile_user_agent(),
             web_user_agent: Self::default_web_user_agent(),
             web_session_ready,
@@ -646,6 +652,25 @@ impl NetdiskClient {
         Ok(())
     }
 
+    /// 返回当前运行时有效的 STOKEN（保留 None 表示尚未取得）
+    fn current_stoken(&self) -> Option<String> {
+        self.runtime_stoken
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 更新当前运行时有效的 STOKEN；空值不覆盖已有有效凭据。
+    fn update_current_stoken(&self, stoken: Option<&str>) {
+        if let Some(value) = stoken.filter(|value| !value.is_empty()) {
+            *self
+                .runtime_stoken
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value.to_string());
+            info!("运行时 STOKEN 已更新（值已隐藏）");
+        }
+    }
+
     /// 执行预热并返回预热后的 Cookie 数据
     ///
     /// 返回: (panpsc, csrf_token, bdstoken, stoken)
@@ -671,7 +696,7 @@ impl NetdiskClient {
                     Ok(Some(bdstoken)) => {
                         info!("✅ 快捷路径成功：通过 PANPSC 获取到 bdstoken");
                         let panpsc = self.user_auth.panpsc.clone();
-                        let stoken = self.user_auth.stoken.clone();
+                        let stoken = self.current_stoken();
                         return Ok((panpsc, None, Some(bdstoken), stoken));
                     }
                     Ok(None) => {
@@ -740,6 +765,10 @@ impl NetdiskClient {
                         }
                     }
 
+                    // 关键：预热可能轮换 STOKEN。同步更新运行时凭据，
+                    // 后续建目录、分享转存和 REST 请求必须使用新值。
+                    self.update_current_stoken(stoken.as_deref());
+
                     info!(
                         "预热完成,提取到 Cookie: PANPSC={}, csrfToken={}, bdstoken={}, STOKEN={}",
                         panpsc.is_some(),
@@ -774,8 +803,8 @@ impl NetdiskClient {
         let bduss_cookie = format!("BDUSS={}; Domain=.baidu.com; Path=/", self.user_auth.bduss);
         self.cookie_jar.add_cookie_str(&bduss_cookie, &url);
 
-        // 重新添加 STOKEN
-        if let Some(ref stoken) = self.user_auth.stoken {
+        // 重新添加当前运行时 STOKEN（而不是登录时可能已过期的快照）
+        if let Some(stoken) = self.current_stoken().filter(|value| !value.is_empty()) {
             let stoken_cookie = format!("STOKEN={}; Domain=.baidu.com; Path=/", stoken);
             self.cookie_jar.add_cookie_str(&stoken_cookie, &url);
         }
@@ -994,15 +1023,22 @@ impl NetdiskClient {
     /// pan 接口返回 errno=-6（即使 BDUSS 本身通过 passport 校验，见 issue #130）；
     /// 老账号多带 STOKEN 无副作用，因此有 STOKEN 就一律带上。
     fn bduss_cookie_header(&self) -> String {
-        match self.user_auth.stoken.as_deref() {
+        match self.current_stoken() {
             Some(st) if !st.is_empty() => format!("BDUSS={}; STOKEN={}", self.bduss(), st),
             _ => format!("BDUSS={}", self.bduss()),
         }
     }
 
-    /// 获取用户认证信息（用于重建客户端）
+    /// 获取用户认证信息（用于重建客户端）；返回登录时的基础快照。
     pub fn user_auth(&self) -> &UserAuth {
         &self.user_auth
+    }
+
+    /// 获取包含最新运行时 STOKEN 的认证快照，用于持久化或重建客户端。
+    pub fn user_auth_snapshot(&self) -> UserAuth {
+        let mut snapshot = self.user_auth.clone();
+        snapshot.stoken = self.current_stoken();
+        snapshot
     }
 
     /// 获取用户BDUSS
@@ -1989,22 +2025,19 @@ impl NetdiskClient {
             result.push(format!("PANPSC={}", v));
         }
 
-        // 强制 STOKEN 唯一：以登录时保存、已验证可用（可在 BaiduPCS-Go 删除）的
-        // user_auth.stoken 为准，清除 jar 里可能混入的另一域 STOKEN（issue #130）。
-        if let Some(ref st) = self.user_auth.stoken {
-            if !st.is_empty() {
-                // 可观测：jar 里出现多个 STOKEN 正是 issue #130 的触发条件，
-                // 打印命中日志，便于上线后从用户日志确认修复路径生效。
-                let stoken_count = result.iter().filter(|x| x.starts_with("STOKEN=")).count();
-                if stoken_count > 1 {
-                    warn!(
-                        "collect_all_baidu_cookies: 检测到 {} 个 STOKEN（多域混入），已统一为登录保存的 user_auth.stoken（issue #130）",
-                        stoken_count
-                    );
-                }
-                result.retain(|x| !x.starts_with("STOKEN="));
-                result.push(format!("STOKEN={}", st));
+        // 强制 STOKEN 唯一：优先使用最近一次成功预热得到的运行时凭据，
+        // 尚未取得新值时回退到登录时保存的 user_auth.stoken（issue #130）。
+        if let Some(st) = self.current_stoken().filter(|value| !value.is_empty()) {
+            // 可观测：jar 里出现多个 STOKEN 正是 issue #130 的触发条件。
+            let stoken_count = result.iter().filter(|x| x.starts_with("STOKEN=")).count();
+            if stoken_count > 1 {
+                warn!(
+                    "collect_all_baidu_cookies: 检测到 {} 个 STOKEN（多域混入），已统一为当前运行时 STOKEN（issue #130）",
+                    stoken_count
+                );
             }
+            result.retain(|x| !x.starts_with("STOKEN="));
+            result.push(format!("STOKEN={}", st));
         }
 
         let merged = result.join("; ");
@@ -4976,6 +5009,27 @@ mod tests {
 
         let nested_code = anyhow::anyhow!("task_errno=-6");
         assert!(!NetdiskClient::error_has_netdisk_errno(&nested_code, -6));
+    }
+
+    #[tokio::test]
+    async fn test_runtime_stoken_replaces_stale_cookie() {
+        let mut user_auth = create_test_user_auth();
+        user_auth.stoken = Some("old_stoken".to_string());
+        let client = NetdiskClient::new(user_auth).unwrap();
+
+        client.update_current_stoken(Some("new_stoken"));
+
+        let cookies = client.collect_all_baidu_cookies().await.unwrap();
+        assert!(cookies.split("; ").any(|cookie| cookie == "STOKEN=new_stoken"));
+        assert!(!cookies.split("; ").any(|cookie| cookie == "STOKEN=old_stoken"));
+        assert_eq!(
+            client.bduss_cookie_header(),
+            "BDUSS=test_bduss; STOKEN=new_stoken"
+        );
+        assert_eq!(
+            client.user_auth_snapshot().stoken.as_deref(),
+            Some("new_stoken")
+        );
     }
 
     #[test]
